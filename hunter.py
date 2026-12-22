@@ -30,7 +30,6 @@ PROXY_SERVER = None
 
 CERT_COUNTER = 0
 PAAS_PROBED_COUNTER = 0
-DEBUG_SAMPLE_PRINTED = False
 
 LURE_KEYWORDS = re.compile(
     r"(verify|captcha|cloudflare|human|check|robot|meet|zoom|teams|webex|fix|update|"
@@ -40,7 +39,7 @@ LURE_KEYWORDS = re.compile(
 )
 
 HIGH_SIGNAL_KEYWORDS = re.compile(
-    r"(verify|captcha|cloudflare|human|robot|meet|zoom|fix|browser|auth|check|turnstile|claude|invoice)",
+    r"(verify|captcha|cloudflare|human|robot|fix|browser|turnstile|claude-code|notebooklm|zoom-update|meet-join)",
     re.IGNORECASE,
 )
 
@@ -50,32 +49,24 @@ SUSPICIOUS_TLDS = (
 )
 
 MAINSTREAM_TLDS = (".com", ".net", ".org", ".io", ".co", ".app", ".dev", ".us", ".uk", ".in")
+PAAS_SUFFIXES = (".pages.dev", ".vercel.app", ".workers.dev")
 
 # --- EXPANDED 2026 DOM & LURE SIGNATURES ---
 DOM_INDICATORS = [
-    # Classic Win+R
     "windows + r", "win + r", "windows key + r", "win key + r", "⊞ + r", "⊞+r", "run dialog",
-    # FileFix 1.0 (Explorer Address Bar)
     "file explorer", "windows + e", "win + e", "ctrl + l", "alt + d", "address bar",
-    # FileFix 2.0 (Ctrl+S Save-As HTML MoTW Bypass) & Fullscreen Fake Updates
     "ctrl + s", "ctrl+s", "save page as", "save as", "webpage, complete",
     "rename the file", "open the downloaded file", "requestfullscreen",
-    # Win+X / Terminal
     "windows + x", "win + x", "open powershell", "open terminal", "command prompt",
-    # Paste & Execute
     "ctrl + v", "ctrl+v", "paste the", "press enter", "hit enter",
-    # Browser DevTools & Address-Bar javascript: Self-XSS
     "ctrl + shift + i", "ctrl + shift + j", "f12", "allow pasting", "developer tools",
     "javascript:", "paste into address bar", "paste in the address bar",
-    # macOS & Linux Terminal
     "command + space", "cmd + space", "⌘ + space", "command + v", "cmd + v", "press return",
     "ctrl + alt + t", "ctrl + shift + v",
-    # Clipboard APIs
     "navigator.clipboard.writetext", "navigator.clipboard.write", "clipboarditem",
     "execcommand('copy')", 'execcommand("copy")',
 ]
 
-# --- EXPANDED PAYLOAD & EXECUTION SIGNATURES ---
 PAYLOAD_INDICATORS = [
     "mshta", "powershell", "pwsh", "cmd.exe", "cmd /c", "cmd /k", "conhost",
     "rundll32", "regsvr32", "wscript", "cscript", "bitsadmin", "certutil",
@@ -86,7 +77,6 @@ PAYLOAD_INDICATORS = [
     "javascript:", "eth_call",
 ]
 
-# --- ETHERHIDING BLOCKCHAIN RPC ENDPOINTS ---
 ETHERHIDING_RPC_DOMAINS = (
     "polygon-rpc.com", "rpc.ankr.com", "drpc.org", "publicnode.com",
     "bsc-dataseed", "binance.org", "infura.io", "alchemy.com", "llamarpc.com",
@@ -162,20 +152,40 @@ def mark_task_done(db_conn, task_id: int):
     db_conn.execute("DELETE FROM scan_tasks WHERE id = ?", (task_id,))
     db_conn.commit()
 
-# --- DOMAIN FILTER (WITH EXPANDED INFRASTRUCTURE NOISE EXCLUSIONS) ---
+# --- LASER-FOCUSED APEX + PAAS DOMAIN FILTER ---
+IGNORED_INFRASTRUCTURE = (
+    "amazonaws.com", "aws.dev", "azurewebsites.net", "cloudfront.net", "akamaized.net",
+    "fastly.net", "googleusercontent.com", "gstatic.com", "microsoft.com",
+    "google.com", "apple.com", "cloudflare.com", "cloudflare.net", "cloudflareinsights.com",
+    "cloudflareaccess.com", "cloudflareclient.com", "cloudflaressl.com", "warp.plus",
+    "github.io", "gitlab.io", "pki.goog", "letsencrypt.org", "digicert.com",
+    "sectigo.com", "globalsign.com", "amazontrust.com", "sfdc.net", "salesforce.com",
+    "symauth.net", "verisign.com", "office.com", "live.com", "outlook.com",
+    "bing.com", "yahoo.com", "akamai.com", "imperva.com", "incapsula.com",
+    "chatgpt.site", "chatgpt-team.site", "openai.com", "anthropic.com",
+    "zoom.us", "zoomdev.us", "zoomgov.com", "webex.com", "teams.microsoft.com",
+    "netlify.app", "herokuapp.com",
+)
+
 def filter_domain(domain: str) -> bool:
     domain = domain.lower().lstrip("*.")
-    if len(domain) > 65 or domain.count(".") > 3:
+    parts = domain.split(".")
+
+    if len(domain) > 65:
         return False
 
-    if any(ignore in domain for ignore in [
-        "amazonaws.com", "aws.dev", "azurewebsites.net", "cloudfront.net", "akamaized.net",
-        "fastly.net", "googleusercontent.com", "gstatic.com", "microsoft.com",
-        "google.com", "apple.com", "cloudflare.com", "github.io", "gitlab.io",
-        "pki.goog", "letsencrypt.org", "digicert.com", "sectigo.com", "globalsign.com",
-        "amazontrust.com", "sfdc.net", "salesforce.com", "symauth.net", "verisign.com",
-        "office.com", "live.com", "outlook.com", "bing.com", "yahoo.com",
-    ]):
+    # Block known cloud, CDN, CA, and corporate dev/wildcard farms
+    if any(domain == ig or domain.endswith("." + ig) for ig in IGNORED_INFRASTRUCTURE):
+        return False
+
+    is_paas = domain.endswith(PAAS_SUFFIXES)
+
+    # Only inspect Apex root domains (e.g., verify-human.top) OR PaaS subdomains (e.g., verify-cf.pages.dev)
+    # This eliminates 99% of corporate/bulk subdomain noise like *.zoomdev.us or *.chatgpt-team.site
+    if not is_paas and len(parts) != 2:
+        return False
+
+    if is_paas and len(parts) != 3:
         return False
 
     if domain.endswith(SUSPICIOUS_TLDS) and LURE_KEYWORDS.search(domain):
@@ -215,7 +225,6 @@ async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
 
     context = await browser.new_context(**context_kwargs)
 
-    # Block heavy assets to save RAM on 8GB Windows 10
     await context.route(
         "**/*",
         lambda route: route.abort()
@@ -225,7 +234,6 @@ async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
 
     page = await context.new_page()
 
-    # Track redirects, TDS hops, and EtherHiding smart contract RPC calls
     redirect_chain = []
     etherhiding_hits = []
 
@@ -251,7 +259,6 @@ async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
     page.on("response", on_response)
     page.on("request", lambda req: asyncio.create_task(on_request(req)))
 
-    # Anti-cloaking stealth + Multi-API clipboard hook + fetch/XHR hook
     init_js = (
         f"Object.defineProperty(navigator, 'platform', {{ get: () => '{profile['platform']}' }});\n"
         "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });\n"
@@ -299,7 +306,6 @@ async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
         if not response or response.status >= 400:
             return None
 
-        # Simulate brief human mouse movement to bypass basic bot checks
         try:
             await page.mouse.move(random.randint(100, 500), random.randint(100, 400))
         except Exception:
@@ -339,7 +345,6 @@ async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
             if any(ind in s.lower() for s in all_strings) or ind in html_content
         ]
 
-        # Classify detected ClickFix / FileFix variant
         variant = "ClickFix (Generic)"
         if any(k in matched_dom for k in ["ctrl + s", "ctrl+s", "save page as", "webpage, complete", "rename the file"]):
             variant = "FileFix 2.0 (Save-As MoTW Bypass)"
@@ -502,7 +507,7 @@ def discover_active_ct_logs() -> list[str]:
     return fallback_logs
 
 async def direct_ct_log_poller(db_conn):
-    global CERT_COUNTER, DEBUG_SAMPLE_PRINTED
+    global CERT_COUNTER
     loop = asyncio.get_running_loop()
     ct_logs = await loop.run_in_executor(None, discover_active_ct_logs)
     log_idx = 0
@@ -551,7 +556,6 @@ async def direct_ct_log_poller(db_conn):
         await asyncio.sleep(6)
 
 # --- 3. PAAS WILDCARD SUBDOMAIN HUNTER (pages.dev / vercel.app / workers.dev) ---
-PAAS_SUFFIXES = (".pages.dev", ".vercel.app", ".workers.dev")
 PAAS_PREFIXES = [
     "verify-human", "cloudflare-verify", "human-check", "captcha-verify",
     "cf-check", "security-verify", "robot-check", "browser-update",
@@ -559,7 +563,6 @@ PAAS_PREFIXES = [
 ]
 
 def _probe_single_paas_host(host: str) -> bool:
-    """Lightweight HTTP check to see if a PaaS subdomain exists and returns an active page."""
     try:
         req = urllib.request.Request(
             f"https://{host}",
@@ -571,7 +574,6 @@ def _probe_single_paas_host(host: str) -> bool:
         with urllib.request.urlopen(req, timeout=4) as resp:
             if resp.status == 200:
                 body = resp.read(2048).decode("utf-8", errors="ignore").lower()
-                # Skip default Cloudflare/Vercel 404 or blank template pages
                 if any(k in body for k in ["verify", "captcha", "human", "robot", "clipboard", "windows", "turnstile", "check"]):
                     return True
     except Exception:
@@ -579,7 +581,6 @@ def _probe_single_paas_host(host: str) -> bool:
     return False
 
 async def paas_wildcard_prober(db_conn):
-    """Probes common ClickFix PaaS subdomain permutations hidden behind wildcard SSL certs."""
     global PAAS_PROBED_COUNTER
     loop = asyncio.get_running_loop()
     chars = string.ascii_lowercase + string.digits
@@ -589,7 +590,6 @@ async def paas_wildcard_prober(db_conn):
         for _ in range(15):
             prefix = random.choice(PAAS_PREFIXES)
             suffix = random.choice(PAAS_SUFFIXES)
-            # Test both bare prefix-number and random 3-char hash variants
             tag = random.choice([
                 str(random.randint(1, 99)),
                 "".join(random.choices(chars, k=3)),
@@ -624,7 +624,7 @@ async def main():
                 "--disable-gpu",
             ],
         )
-        print("[4/4] ClickFix Hunter v3 Active! Hits will save to:", HITS_PATH, flush=True)
+        print("[4/4] ClickFix Hunter v3.2 Active! Hits will save to:", HITS_PATH, flush=True)
 
         scheduler_task = asyncio.create_task(scheduler_loop(browser, db_conn))
         ct_poller_task = asyncio.create_task(direct_ct_log_poller(db_conn))
@@ -646,5 +646,5 @@ async def main():
         await asyncio.gather(scheduler_task, ct_poller_task, paas_task)
 
 if __name__ == "__main__":
-    print("[0/4] Booting hunter.py (v3 Stealth + PaaS + EtherHiding)...", flush=True)
+    print("[0/4] Booting hunter.py (v3.2 Apex-Only + Stealth + PaaS + EtherHiding)...", flush=True)
     asyncio.run(main())
