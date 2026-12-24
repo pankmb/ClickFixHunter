@@ -1,635 +1,588 @@
 import asyncio
-import base64
 import json
 import os
-import random
 import re
 import sqlite3
-import string
-import struct
-import time
-import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
 import certstream
-from cryptography import x509
-from cryptography.x509.oid import ExtensionOID, NameOID
+import requests
 from playwright.async_api import async_playwright
-from deobfuscator import analyze_payloads
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "clickfix_queue.db")
-HITS_PATH = os.path.join(BASE_DIR, "clickfix_hits.jsonl")
+# ==============================================================================
+# CONFIGURATION (8GB RAM OPTIMIZED)
+# ==============================================================================
+DB_PATH = "clickfix_hunter.db"
+HITS_FILE = "clickfix_hits.jsonl"
+MAX_CONCURRENT_WORKERS = 2  # Strictly capped at 2 active workers for 8GB RAM
 
-# --- 8 GB RAM TUNING PARAMETERS ---
-MAX_CONCURRENT_WORKERS = 3
-MAX_PENDING_QUEUE_SIZE = 5000
-SCAN_DELAYS_SECONDS = [0, 900, 3600]  # T+0m, T+15m, T+60m
+# Optional API Keys via environment variables (URLScan works without a key)
+SHODAN_API_KEY = os.getenv("SHODAN_API_KEY", "")
+URLSCAN_API_KEY = os.getenv("URLSCAN_API_KEY", "")
 
-# Optional: Set residential proxy here (e.g., "http://user:pass@gate.provider.com:7777")
-PROXY_SERVER = None
+SHODAN_POLL_INTERVAL_SEC = 1800   # Poll Shodan every 30 minutes
+URLSCAN_POLL_INTERVAL_SEC = 900   # Poll URLScan.io every 15 minutes
+CRTSH_POLL_INTERVAL_SEC = 600     # Poll crt.sh every 10 minutes
+HEARTBEAT_INTERVAL_SEC = 60       # Print live stats every 60 seconds
 
-CERT_COUNTER = 0
-PAAS_PROBED_COUNTER = 0
-
-LURE_KEYWORDS = re.compile(
-    r"(verify|captcha|cloudflare|human|check|robot|meet|zoom|teams|webex|fix|update|"
-    r"auth|browser|session|support|booking|invoice|doc|pdf|drive|wallet|connect|patch|driver|"
-    r"claude|notebooklm|chatgpt|gemini|cursor|copilot|turnstile)",
-    re.IGNORECASE,
+# Target TLDs and PaaS suffixes
+TARGET_SUFFIXES = (
+    ".sbs",
+    ".pages.dev",
+    ".workers.dev",
+    ".vercel.app",
+    ".netlify.app",
+    ".chatgpt.site",
 )
 
-HIGH_SIGNAL_KEYWORDS = re.compile(
-    r"(verify|captcha|cloudflare|human|robot|fix|browser|turnstile|claude-code|notebooklm|zoom-update|meet-join)",
-    re.IGNORECASE,
+# High-volume infrastructure noise to drop immediately
+NOISE_DOMAINS = (
+    "cloudflaressl.com",
+    "symauth.net",
+    "amazontrust.com",
+    "letsencrypt.org",
+    "digicert.com",
+    "sectigo.com",
+    "pki.goog",
+    "urlscan.io",
 )
 
-SUSPICIOUS_TLDS = (
-    ".top", ".xyz", ".click", ".icu", ".vip", ".sbs", ".shop",
-    ".online", ".site", ".cfd", ".buzz", ".live", ".tech", ".store", ".pro"
-)
-
-MAINSTREAM_TLDS = (".com", ".net", ".org", ".io", ".co", ".app", ".dev", ".us", ".uk", ".in")
-PAAS_SUFFIXES = (".pages.dev", ".vercel.app", ".workers.dev")
-
-# --- EXPANDED 2026 DOM & LURE SIGNATURES ---
-DOM_INDICATORS = [
-    "windows + r", "win + r", "windows key + r", "win key + r", "⊞ + r", "⊞+r", "run dialog",
-    "file explorer", "windows + e", "win + e", "ctrl + l", "alt + d", "address bar",
-    "ctrl + s", "ctrl+s", "save page as", "save as", "webpage, complete",
-    "rename the file", "open the downloaded file", "requestfullscreen",
-    "windows + x", "win + x", "open powershell", "open terminal", "command prompt",
-    "ctrl + v", "ctrl+v", "paste the", "press enter", "hit enter",
-    "ctrl + shift + i", "ctrl + shift + j", "f12", "allow pasting", "developer tools",
-    "javascript:", "paste into address bar", "paste in the address bar",
-    "command + space", "cmd + space", "⌘ + space", "command + v", "cmd + v", "press return",
-    "ctrl + alt + t", "ctrl + shift + v",
-    "navigator.clipboard.writetext", "navigator.clipboard.write", "clipboarditem",
-    "execcommand('copy')", 'execcommand("copy")',
-]
-
-PAYLOAD_INDICATORS = [
-    "mshta", "powershell", "pwsh", "cmd.exe", "cmd /c", "cmd /k", "conhost",
-    "rundll32", "regsvr32", "wscript", "cscript", "bitsadmin", "certutil",
-    "msiexec", "forfiles", "pcalua", "curl ", "wget ", "irm ", "iex(", "iex ",
-    "invoke-expression", "invoke-webrequest", "-enc ", "-encodedcommand",
-    "\\\\", "webdav", "@ssl", "osascript", "/bin/bash", "/bin/sh", "zsh -c",
-    "bash -c", "base64 -d", "xattr -c", "chmod +x", "document.cookie", "localstorage",
-    "javascript:", "eth_call",
-]
-
-ETHERHIDING_RPC_DOMAINS = (
-    "polygon-rpc.com", "rpc.ankr.com", "drpc.org", "publicnode.com",
-    "bsc-dataseed", "binance.org", "infura.io", "alchemy.com", "llamarpc.com",
-)
-
+# Dual-OS Profiles to bypass OS-cloaked ClickFix gates
 OS_PROFILES = [
     {
         "name": "Windows_11_Chrome",
-        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        "user_agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "platform": "Win32",
+        "viewport": {"width": 1366, "height": 768},
     },
     {
-        "name": "macOS_Safari",
-        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+        "name": "macOS_Sonoma_Safari",
+        "user_agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            "Version/17.6 Safari/605.1.15"
+        ),
         "platform": "MacIntel",
+        "viewport": {"width": 1440, "height": 900},
     },
 ]
 
-SEARCH_REFERERS = [
-    "https://www.google.com/",
-    "https://www.bing.com/",
-    "https://duckduckgo.com/",
+# ==============================================================================
+# URLSCAN.IO PUBLIC SEARCH QUERIES (WITH AS13335 CLOUDFLARE EXCLUSIONS)
+# ==============================================================================
+URLSCAN_QUERIES = [
+    # 1. Fake Cloudflare / CAPTCHA verification pages NOT hosted on Cloudflare AS13335
+    'page.title:"Just a moment..." AND NOT page.asn:AS13335 AND NOT domain:cloudflare.com',
+    'page.title:"Verify you are human" AND NOT page.asn:AS13335',
+    'page.title:"Human Verification" AND NOT page.asn:AS13335',
+
+    # 2. Fake Chrome / Browser update overlays
+    'page.title:"Update Chrome" AND NOT domain:google.com',
+    'page.title:"Chrome is out of date" AND NOT domain:google.com',
+
+    # 3. Newly scanned .sbs & PaaS lures
+    'domain:*.sbs AND (page.title:"Verify" OR page.title:"Update" OR page.title:"Captcha")',
+    'domain:*.pages.dev AND (page.title:"Verify" OR page.title:"Human")',
+    'domain:*.workers.dev AND (page.title:"Verify" OR page.title:"Human")',
 ]
 
-# --- SQLITE DELAYED SCHEDULER ---
+# ==============================================================================
+# SHODAN QUERIES (FREE-TIER COMPATIBLE + AUTO-FALLBACK)
+# ==============================================================================
+SHODAN_FREE_QUERIES = [
+    'http.title:"Just a moment..." -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.title:"Verify you are human" -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.title:"Human Verification" -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.title:"Checking your browser" -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.title:"Update Chrome" -org:"Google LLC"',
+    'http.title:"Browser Update"',
+    'http.title:"Chrome Update"',
+    'hostname:.sbs http.title:"Verify"',
+    'hostname:.sbs http.title:"Update"',
+    'hostname:.sbs http.title:"Captcha"',
+    'hostname:.sbs "Verification ID"',
+    '"navigator.clipboard.writeText" "powershell"',
+    '"Verification ID:" "reCAPTCHA"',
+]
+
+SHODAN_PAID_QUERIES = [
+    'http.favicon.hash:-723773908 -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.favicon.hash:631108382 -org:"Cloudflare" -org:"Cloudflare, Inc."',
+    'http.favicon.hash:-1175420087 -org:"Google LLC"',
+    'http.favicon.hash:708578229 http.title:"Update" -org:"Google LLC"',
+    'http.favicon.hash:-682517035',   # Lunex Stealer panel
+    'http.favicon.hash:-1575503644',  # Needle Stealer panel
+    'http.html:"Verify you are human" http.html:"Win + R"',
+]
+
+# ==============================================================================
+# TIGHTENED CLICKFIX DETONATION SIGNATURES (HIGH-SIGNAL ONLY)
+# ==============================================================================
+# Legitimate Cloudflare Turnstile pages are excluded via cdn-cgi/challenge-platform
+# check below, AND we require explicit shell/clipboard/Run-dialog lure patterns.
+CLOUDFLARE_LEGIT_MARKERS = (
+    "/cdn-cgi/challenge-platform/",
+    "window._cf_chl_opt",
+    "challenges.cloudflare.com/turnstile",
+)
+
+CLICKFIX_STRONG_INDICATORS = [
+    r"navigator\.clipboard\.writeText",
+    r"document\.execCommand\(['\"]copy['\"]\)",
+    r"Win\s*\+\s*R",
+    r"Windows\s*Key\s*\+\s*R",
+    r"CTRL\s*\+\s*V",
+    r"mshta(?:\.exe)?\s+http",
+    r"powershell(?:\.exe)?\s+.*(?:-enc|-e\s|-w\s+hidden|iex|invoke-expression|irm\s)",
+    r"cmd(?:\.exe)?\s+/c\s+.*(?:curl|bitsadmin|certutil|mshta|powershell)",
+    r"curl\s+-[fsSL]+\s+http.*\|\s*(?:ba)?sh",
+    r"Verification\s*ID:\s*\d{4,6}",
+]
+COMPILED_STRONG_INDICATORS = [re.compile(pat, re.IGNORECASE) for pat in CLICKFIX_STRONG_INDICATORS]
+
+
+# ==============================================================================
+# DATABASE & QUEUE MANAGEMENT
+# ==============================================================================
 def init_db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS scan_tasks ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "domain TEXT NOT NULL, "
-        "stage INTEGER NOT NULL, "
-        "run_at REAL NOT NULL, "
-        "status TEXT DEFAULT 'pending', "
-        "UNIQUE(domain, stage))"
+        """
+        CREATE TABLE IF NOT EXISTS seen_targets (
+            target TEXT PRIMARY KEY,
+            source TEXT,
+            first_seen TEXT
+        )
+        """
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_run_at ON scan_tasks (status, run_at)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scan_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target TEXT NOT NULL,
+            stage INTEGER NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT DEFAULT 'pending'
+        )
+        """
+    )
     conn.commit()
     return conn
 
-def enqueue_domain_stages(db_conn, domain: str, immediate_only: bool = False):
-    now = time.time()
-    delays = [0] if immediate_only else SCAN_DELAYS_SECONDS
-    try:
-        cur = db_conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM scan_tasks WHERE status = 'pending'")
-        if cur.fetchone()[0] >= MAX_PENDING_QUEUE_SIZE:
-            return
-        for idx, delay in enumerate(delays):
-            cur.execute(
-                "INSERT OR IGNORE INTO scan_tasks (domain, stage, run_at) VALUES (?, ?, ?)",
-                (domain, idx, now + delay),
-            )
-        db_conn.commit()
-    except Exception:
-        pass
 
-def fetch_due_tasks(db_conn, limit: int = 10) -> list[tuple]:
-    now = time.time()
-    cur = db_conn.cursor()
-    cur.execute(
-        "SELECT id, domain, stage FROM scan_tasks WHERE status = 'pending' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
-        (now, limit),
+def filter_target(raw_domain: str) -> bool:
+    if not raw_domain:
+        return False
+    d = raw_domain.lower().strip().lstrip("*.")
+    if any(noise in d for noise in NOISE_DOMAINS):
+        return False
+    return d.endswith(TARGET_SUFFIXES)
+
+
+def enqueue_target_stages(db_conn, target: str, source: str = "certstream", immediate_only: bool = False):
+    clean_target = target.lower().strip().lstrip("*.")
+    if not clean_target or any(noise in clean_target for noise in NOISE_DOMAINS):
+        return
+
+    now = datetime.now(timezone.utc)
+
+    cur = db_conn.execute("SELECT 1 FROM seen_targets WHERE target = ?", (clean_target,))
+    if cur.fetchone():
+        return  # Already queued or scanned
+
+    db_conn.execute(
+        "INSERT INTO seen_targets (target, source, first_seen) VALUES (?, ?, ?)",
+        (clean_target, source, now.isoformat()),
     )
-    rows = cur.fetchall()
-    if rows:
-        ids = [(r[0],) for r in rows]
-        cur.executemany("UPDATE scan_tasks SET status = 'running' WHERE id = ?", ids)
-        db_conn.commit()
-    return rows
 
-def mark_task_done(db_conn, task_id: int):
-    db_conn.execute("DELETE FROM scan_tasks WHERE id = ?", (task_id,))
+    # Staged delays defeat T+0 cloaking where threat actors enable the lure 15-60m after cert issuance
+    delays = [0] if immediate_only else [0, 15, 60]
+    for stage_idx, mins in enumerate(delays):
+        due_time = (now + timedelta(minutes=mins)).isoformat()
+        db_conn.execute(
+            "INSERT INTO scan_tasks (target, stage, due_at, status) VALUES (?, ?, ?, 'pending')",
+            (clean_target, stage_idx, due_time),
+        )
     db_conn.commit()
 
-# --- LASER-FOCUSED APEX + PAAS DOMAIN FILTER ---
-IGNORED_INFRASTRUCTURE = (
-    "amazonaws.com", "aws.dev", "azurewebsites.net", "cloudfront.net", "akamaized.net",
-    "fastly.net", "googleusercontent.com", "gstatic.com", "microsoft.com",
-    "google.com", "apple.com", "cloudflare.com", "cloudflare.net", "cloudflareinsights.com",
-    "cloudflareaccess.com", "cloudflareclient.com", "cloudflaressl.com", "warp.plus",
-    "github.io", "gitlab.io", "pki.goog", "letsencrypt.org", "digicert.com",
-    "sectigo.com", "globalsign.com", "amazontrust.com", "sfdc.net", "salesforce.com",
-    "symauth.net", "verisign.com", "office.com", "live.com", "outlook.com",
-    "bing.com", "yahoo.com", "akamai.com", "imperva.com", "incapsula.com",
-    "chatgpt.site", "chatgpt-team.site", "openai.com", "anthropic.com",
-    "zoom.us", "zoomdev.us", "zoomgov.com", "webex.com", "teams.microsoft.com",
-    "netlify.app", "herokuapp.com",
-)
 
-def filter_domain(domain: str) -> bool:
-    domain = domain.lower().lstrip("*.")
-    parts = domain.split(".")
+def claim_single_due_task(db_conn):
+    """Claims at most ONE due task atomically so Running count never exceeds active workers."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cur = db_conn.execute(
+        """
+        SELECT id, target, stage FROM scan_tasks
+        WHERE status = 'pending' AND due_at <= ?
+        ORDER BY due_at ASC LIMIT 1
+        """,
+        (now_iso,),
+    )
+    row = cur.fetchone()
+    if row:
+        db_conn.execute("UPDATE scan_tasks SET status = 'running' WHERE id = ?", (row[0],))
+        db_conn.commit()
+    return row
 
-    if len(domain) > 65:
-        return False
 
-    # Block known cloud, CDN, CA, and corporate dev/wildcard farms
-    if any(domain == ig or domain.endswith("." + ig) for ig in IGNORED_INFRASTRUCTURE):
-        return False
+def mark_task_done(db_conn, task_id: int):
+    db_conn.execute("UPDATE scan_tasks SET status = 'done' WHERE id = ?", (task_id,))
+    db_conn.commit()
 
-    is_paas = domain.endswith(PAAS_SUFFIXES)
 
-    # Only inspect Apex root domains (e.g., verify-human.top) OR PaaS subdomains (e.g., verify-cf.pages.dev)
-    # This eliminates 99% of corporate/bulk subdomain noise like *.zoomdev.us or *.chatgpt-team.site
-    if not is_paas and len(parts) != 2:
-        return False
+# ==============================================================================
+# PLAYWRIGHT SCANNER WITH HTTP/HTTPS FALLBACK & CLIPBOARD HOOK
+# ==============================================================================
+async def scan_with_profile(browser, target: str, profile: dict):
+    context = await browser.new_context(
+        user_agent=profile["user_agent"],
+        viewport=profile["viewport"],
+        ignore_https_errors=True,
+    )
 
-    if is_paas and len(parts) != 3:
-        return False
-
-    if domain.endswith(SUSPICIOUS_TLDS) and LURE_KEYWORDS.search(domain):
-        return True
-
-    if domain.endswith(MAINSTREAM_TLDS) and HIGH_SIGNAL_KEYWORDS.search(domain):
-        return True
-
-    if any(k in domain for k in [
-        "verify-human", "cloudflare-check", "captcha-verify", "browser-fix",
-        "human-check", "security-verify", "robot-check", "meet-join", "zoom-update",
-        "verify-account", "captcha-check", "human-verify", "cf-verify", "turnstile-check",
-    ]):
-        return True
-
-    return False
-
-# --- STEALTH + ETHERHIDING + CLIPBOARD PLAYWRIGHT DETONATION ---
-async def scan_with_profile(browser, domain: str, profile: dict) -> dict | None:
-    url = f"https://{domain}"
-    context_kwargs = {
-        "user_agent": profile["user_agent"],
-        "viewport": {"width": 1366, "height": 768},
-        "locale": "en-US",
-        "timezone_id": "America/New_York",
-        "permissions": ["clipboard-read", "clipboard-write"],
-        "extra_http_headers": {
-            "Referer": random.choice(SEARCH_REFERERS),
-            "Accept-Language": "en-US,en;q=0.9",
-            "Sec-Fetch-Site": "cross-site",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Dest": "document",
-        },
-    }
-    if PROXY_SERVER:
-        context_kwargs["proxy"] = {"server": PROXY_SERVER}
-
-    context = await browser.new_context(**context_kwargs)
-
-    await context.route(
-        "**/*",
-        lambda route: route.abort()
-        if route.request.resource_type in {"image", "media", "font"}
-        else route.continue_(),
+    # Hook clipboard writes before any page JS executes
+    await context.add_init_script(
+        """
+        window.__capturedClipboard = [];
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+            navigator.clipboard.writeText = async (text) => {
+                window.__capturedClipboard.push(String(text));
+                return origWriteText(text).catch(() => {});
+            };
+        }
+        """
     )
 
     page = await context.new_page()
 
-    redirect_chain = []
-    etherhiding_hits = []
-
-    def on_response(resp):
-        try:
-            if resp.status in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location", "")
-                if loc:
-                    redirect_chain.append(f"{resp.status} -> {loc}")
-        except Exception:
-            pass
-
-    async def on_request(req):
-        try:
-            req_url = req.url.lower()
-            if any(rpc in req_url for rpc in ETHERHIDING_RPC_DOMAINS):
-                post_data = req.post_data or ""
-                if "eth_call" in post_data or "eth_getcode" in post_data:
-                    etherhiding_hits.append({"rpc_url": req.url, "payload": post_data[:300]})
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-    page.on("request", lambda req: asyncio.create_task(on_request(req)))
-
-    init_js = (
-        f"Object.defineProperty(navigator, 'platform', {{ get: () => '{profile['platform']}' }});\n"
-        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });\n"
-        "Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });\n"
-        "Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });\n"
-        "window.chrome = window.chrome || { runtime: {} };\n"
-        "window.__capturedClipboard = [];\n"
-        "if (navigator.clipboard && navigator.clipboard.writeText) {\n"
-        "    const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);\n"
-        "    navigator.clipboard.writeText = async (text) => {\n"
-        "        window.__capturedClipboard.push(String(text));\n"
-        "        return origWriteText(text);\n"
-        "    };\n"
-        "}\n"
-        "if (navigator.clipboard && navigator.clipboard.write) {\n"
-        "    const origWrite = navigator.clipboard.write.bind(navigator.clipboard);\n"
-        "    navigator.clipboard.write = async (items) => {\n"
-        "        try {\n"
-        "            for (const item of items) {\n"
-        "                if (item.types.includes('text/plain')) {\n"
-        "                    const blob = await item.getType('text/plain');\n"
-        "                    window.__capturedClipboard.push(await blob.text());\n"
-        "                }\n"
-        "            }\n"
-        "        } catch (e) {}\n"
-        "        return origWrite(items);\n"
-        "    };\n"
-        "}\n"
-        "const origExecCommand = document.execCommand.bind(document);\n"
-        "document.execCommand = (commandId, showUI, value) => {\n"
-        "    if (String(commandId).toLowerCase() === 'copy') {\n"
-        "        const selected = window.getSelection().toString();\n"
-        "        const activeEl = document.activeElement;\n"
-        "        const activeVal = activeEl && activeEl.value ? activeEl.value : '';\n"
-        "        if (selected) window.__capturedClipboard.push(selected);\n"
-        "        if (activeVal) window.__capturedClipboard.push(activeVal);\n"
-        "    }\n"
-        "    return origExecCommand(commandId, showUI, value);\n"
-        "};\n"
+    # Block heavy media/fonts to conserve RAM and speed up scans
+    await page.route(
+        "**/*",
+        lambda route: route.abort()
+        if route.request.resource_type in ("image", "media", "font")
+        else route.continue_(),
     )
-    await page.add_init_script(init_js)
 
-    try:
-        response = await page.goto(url, timeout=12000, wait_until="domcontentloaded")
-        if not response or response.status >= 400:
-            return None
+    # Build candidate URLs (HTTPS first, fallback to HTTP)
+    if target.startswith(("http://", "https://")):
+        candidate_urls = [target]
+    else:
+        candidate_urls = [f"https://{target}", f"http://{target}"]
 
+    final_url = None
+    html_content = ""
+    page_title = ""
+
+    for url in candidate_urls:
         try:
-            await page.mouse.move(random.randint(100, 500), random.randint(100, 400))
+            resp = await page.goto(url, timeout=15000, wait_until="domcontentloaded")
+            if resp and resp.status < 500:
+                await page.wait_for_timeout(2500)  # Let delayed JS lures render
+                final_url = page.url
+                html_content = await page.content()
+                page_title = await page.title()
+                break
         except Exception:
-            pass
+            continue
 
-        await page.wait_for_timeout(2200)
+    if not final_url or not html_content:
+        await context.close()
+        return None
 
-        for selector in [
-            "text=/verify/i", "text=/human/i", "text=/robot/i",
-            "text=/continue/i", "text=/fix/i", "text=/copy/i",
-            "text=/update/i", "text=/install/i",
-            "input[type='checkbox']", "button", "[role='button']"
-        ]:
-            try:
-                el = page.locator(selector).first
-                if await el.is_visible(timeout=300):
-                    await el.click(timeout=600)
-                    await page.wait_for_timeout(700)
-            except Exception:
-                pass
+    # Skip genuine Cloudflare Turnstile / Managed Challenge pages
+    if any(marker in html_content for marker in CLOUDFLARE_LEGIT_MARKERS):
+        await context.close()
+        return None
 
-        html_content = (await page.content()).lower()
-        hidden_inputs = await page.evaluate(
-            """() => Array.from(document.querySelectorAll('textarea, input[type="text"], input[type="hidden"], code, pre'))
-                       .map(el => el.value || el.innerText || '')
-                       .filter(val => val.length > 10)"""
-        )
-        captured_js_clipboard = await page.evaluate("window.__capturedClipboard")
-        actual_clipboard = await page.evaluate("navigator.clipboard.readText().catch(() => '')")
-
-        clipboard_list = list(set(captured_js_clipboard + ([actual_clipboard] if actual_clipboard else [])))
-        all_strings = list(set(clipboard_list + hidden_inputs))
-
-        matched_dom = [ind for ind in DOM_INDICATORS if ind in html_content]
-        matched_payload = [
-            ind for ind in PAYLOAD_INDICATORS
-            if any(ind in s.lower() for s in all_strings) or ind in html_content
-        ]
-
-        variant = "ClickFix (Generic)"
-        if any(k in matched_dom for k in ["ctrl + s", "ctrl+s", "save page as", "webpage, complete", "rename the file"]):
-            variant = "FileFix 2.0 (Save-As MoTW Bypass)"
-        elif any(k in matched_dom for k in ["file explorer", "windows + e", "win + e", "ctrl + l", "alt + d", "address bar"]):
-            variant = "FileFix 1.0 (Explorer Address Bar)"
-        elif any(k in matched_dom for k in ["javascript:", "paste into address bar", "paste in the address bar"]):
-            variant = "Address-Bar javascript: Self-XSS"
-        elif any(k in matched_dom for k in ["command + space", "cmd + space", "⌘ + space", "command + v", "cmd + v"]):
-            variant = "macOS Terminal ClickFix"
-        elif any(k in matched_dom for k in ["ctrl + shift + i", "ctrl + shift + j", "f12", "allow pasting"]):
-            variant = "Browser DevTools Self-XSS"
-        elif any(k in matched_dom for k in ["windows + x", "win + x", "open powershell", "open terminal"]):
-            variant = "Win+X Terminal ClickFix"
-        elif any(k in matched_dom for k in ["windows + r", "win + r", "windows key + r", "run dialog"]):
-            variant = "Classic Win+R Run Dialog ClickFix"
-        elif etherhiding_hits:
-            variant = "EtherHiding Blockchain C2 Loader"
-
-        is_hit = (
-            (matched_dom and matched_payload)
-            or len(matched_dom) >= 2
-            or bool(captured_js_clipboard)
-            or bool(etherhiding_hits)
-        )
-
-        if is_hit:
-            ioc_analysis = analyze_payloads(all_strings)
-            return {
-                "variant": variant,
-                "os_profile": profile["name"],
-                "final_url": page.url,
-                "redirect_chain": redirect_chain,
-                "etherhiding_rpc_calls": etherhiding_hits,
-                "matched_dom": matched_dom,
-                "matched_payload": matched_payload,
-                "captured_clipboard": clipboard_list,
-                "deobfuscated_analysis": ioc_analysis,
-            }
+    # Attempt clicking fake CAPTCHA checkboxes to trigger clipboard hijacks
+    try:
+        checkbox = page.locator("input[type='checkbox'], .recaptcha-checkbox, #verify-btn, button").first
+        if await checkbox.count() > 0:
+            await checkbox.click(timeout=2000)
+            await page.wait_for_timeout(1000)
     except Exception:
         pass
-    finally:
-        await context.close()
+
+    captured_clipboard = await page.evaluate("window.__capturedClipboard || []")
+    await context.close()
+
+    # Evaluate hits against strong ClickFix indicators
+    matched_rules = []
+    for regex in COMPILED_STRONG_INDICATORS:
+        if regex.search(html_content):
+            matched_rules.append(regex.pattern)
+
+    # Require either captured clipboard payload OR >= 2 strong ClickFix lure indicators
+    if captured_clipboard or len(matched_rules) >= 2:
+        return {
+            "url": final_url,
+            "os_profile": profile["name"],
+            "title": page_title,
+            "captured_clipboard": captured_clipboard,
+            "matched_indicators": matched_rules,
+        }
+
     return None
 
-async def inspect_domain_dual_os(browser, domain: str, stage: int):
+
+async def inspect_target_dual_os(browser, target: str, stage: int):
     stage_labels = ["T+0m", "T+15m", "T+60m"]
     for profile in OS_PROFILES:
-        result = await scan_with_profile(browser, domain, profile)
+        result = await scan_with_profile(browser, target, profile)
         if result:
             alert = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "scan_stage": stage_labels[stage] if stage < len(stage_labels) else f"stage_{stage}",
-                "domain": domain,
+                "target": target,
                 **result,
             }
-            print(f"\n[!] CLICKFIX HIT [{alert['variant']}] ({alert['scan_stage']} | {profile['name']}): {domain}", flush=True)
+            print(f"\n[!] CLICKFIX HIT ({alert['scan_stage']} | {profile['name']}): {target}", flush=True)
             print(json.dumps(alert, indent=2), flush=True)
-            with open(HITS_PATH, "a", encoding="utf-8") as f:
+            with open(HITS_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(alert) + "\n")
-            break
+            break  # Stop scanning second OS once confirmed malicious
 
-async def scheduler_loop(browser, db_conn):
-    sem = asyncio.Semaphore(MAX_CONCURRENT_WORKERS)
 
-    async def run_single_task(task_id: int, domain: str, stage: int):
-        async with sem:
-            try:
-                stage_label = ["T+0m", "T+15m", "T+60m"][stage] if stage < 3 else f"stage_{stage}"
-                print(f"[~] Scanning ({stage_label}): {domain}", flush=True)
-                await inspect_domain_dual_os(browser, domain, stage)
-            finally:
-                mark_task_done(db_conn, task_id)
+# ==============================================================================
+# HARVESTERS: CERTSTREAM, CRT.SH, URLSCAN.IO, AND SHODAN API
+# ==============================================================================
+def certstream_callback(message, context, db_conn):
+    if message.get("message_type") == "certificate_update":
+        all_domains = message.get("data", {}).get("leaf_cert", {}).get("all_domains", [])
+        for domain in all_domains:
+            if filter_target(domain):
+                enqueue_target_stages(db_conn, domain, source="certstream", immediate_only=False)
+
+
+async def crtsh_poller_loop(db_conn):
+    """Fallback CT log poller for .sbs in case CertStream drops or lags."""
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            def _fetch_crtsh():
+                r = requests.get(
+                    "https://crt.sh/?q=%25.sbs&output=json",
+                    timeout=35,
+                    headers={"User-Agent": "ClickFixHunter/4.5"},
+                )
+                return r.json() if r.status_code == 200 else []
+
+            entries = await loop.run_in_executor(None, _fetch_crtsh)
+            added = 0
+            for entry in entries[:250]:
+                name_val = entry.get("name_value", "")
+                for line in name_val.splitlines():
+                    if filter_target(line):
+                        enqueue_target_stages(db_conn, line, source="crt.sh", immediate_only=False)
+                        added += 1
+            if added:
+                print(f"[*] crt.sh poller processed {added} .sbs candidates.", flush=True)
+        except Exception as e:
+            print(f"[!] crt.sh poller timeout/error (will retry): {e}", flush=True)
+
+        await asyncio.sleep(CRTSH_POLL_INTERVAL_SEC)
+
+
+async def urlscan_harvester_loop(db_conn):
+    """Queries URLScan.io public Search API for ClickFix lures (works without an API key)."""
+    loop = asyncio.get_running_loop()
+    headers = {"User-Agent": "ClickFixHunter/4.5"}
+    if URLSCAN_API_KEY:
+        headers["API-Key"] = URLSCAN_API_KEY
 
     while True:
-        due_tasks = fetch_due_tasks(db_conn, limit=MAX_CONCURRENT_WORKERS * 2)
-        if due_tasks:
-            for task_id, domain, stage in due_tasks:
-                asyncio.create_task(run_single_task(task_id, domain, stage))
-        else:
-            pending = db_conn.execute("SELECT COUNT(*) FROM scan_tasks WHERE status = 'pending'").fetchone()[0]
+        print(f"[*] Running URLScan.io public sweep ({len(URLSCAN_QUERIES)} queries)...", flush=True)
+        for query in URLSCAN_QUERIES:
+            try:
+                def _query_urlscan(q):
+                    url = "https://urlscan.io/api/v1/search/"
+                    params = {"q": q, "size": 50}
+                    r = requests.get(url, params=params, headers=headers, timeout=35)
+                    return r.status_code, (r.json() if r.status_code == 200 else {})
+
+                status_code, data = await loop.run_in_executor(None, _query_urlscan, query)
+                if status_code == 429:
+                    print("[!] URLScan.io rate limit hit (429) — backing off until next cycle.", flush=True)
+                    break
+
+                results = data.get("results", [])
+                for item in results:
+                    page_info = item.get("page", {})
+                    task_info = item.get("task", {})
+                    candidate_url = page_info.get("url") or task_info.get("url")
+                    candidate_domain = page_info.get("domain") or task_info.get("domain")
+
+                    target = candidate_url if candidate_url else candidate_domain
+                    if target:
+                        enqueue_target_stages(db_conn, target, source="urlscan", immediate_only=True)
+
+                await asyncio.sleep(3.0)  # Respect public search rate limits
+            except Exception as e:
+                print(f"[!] URLScan.io query timeout/error ({query}): {e}", flush=True)
+
+        await asyncio.sleep(URLSCAN_POLL_INTERVAL_SEC)
+
+
+async def shodan_harvester_loop(db_conn):
+    """Queries Shodan using free-tier queries and auto-skips paid filters on 403."""
+    if not SHODAN_API_KEY:
+        print("[!] SHODAN_API_KEY not set — skipping Shodan harvester module.", flush=True)
+        return
+
+    loop = asyncio.get_running_loop()
+    paid_filters_allowed = True
+
+    while True:
+        active_queries = list(SHODAN_FREE_QUERIES)
+        if paid_filters_allowed:
+            active_queries.extend(SHODAN_PAID_QUERIES)
+
+        print(f"[*] Running Shodan sweep ({len(active_queries)} queries)...", flush=True)
+        for query in active_queries:
+            try:
+                def _query_shodan(q):
+                    url = "https://api.shodan.io/shodan/host/search"
+                    params = {"key": SHODAN_API_KEY, "query": q, "minify": True}
+                    r = requests.get(url, params=params, timeout=30)
+                    return r.status_code, (r.json() if r.status_code == 200 else {})
+
+                status_code, data = await loop.run_in_executor(None, _query_shodan, query)
+                if status_code == 403:
+                    if paid_filters_allowed:
+                        print("[*] Shodan free-tier key detected — switching strictly to free-tier queries.", flush=True)
+                        paid_filters_allowed = False
+                    await asyncio.sleep(1.5)
+                    continue
+
+                matches = data.get("matches", [])
+                for match in matches:
+                    ip_str = match.get("ip_str")
+                    port = match.get("port", 80)
+                    hostnames = match.get("hostnames", [])
+                    ssl_info = match.get("ssl")
+
+                    if hostnames:
+                        for host in hostnames:
+                            enqueue_target_stages(db_conn, host, source="shodan_host", immediate_only=True)
+                    elif ip_str:
+                        scheme = "https" if (ssl_info or port in (443, 8443)) else "http"
+                        raw_url = f"{scheme}://{ip_str}:{port}"
+                        enqueue_target_stages(db_conn, raw_url, source="shodan_ip", immediate_only=True)
+
+                await asyncio.sleep(1.5)  # Respect Shodan 1 req/sec rate limit
+            except Exception as e:
+                print(f"[!] Shodan query error ({query}): {e}", flush=True)
+
+        await asyncio.sleep(SHODAN_POLL_INTERVAL_SEC)
+
+
+# ==============================================================================
+# HEARTBEAT MONITOR & TRUE 2-WORKER POOL
+# ==============================================================================
+async def heartbeat_loop(db_conn):
+    """Prints live harvester, queue, and detonation counts every 60 seconds."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
+        try:
+            now_local = datetime.now().strftime("%H:%M:%S")
+            now_utc_iso = datetime.now(timezone.utc).isoformat()
+
+            src_rows = db_conn.execute(
+                "SELECT source, COUNT(*) FROM seen_targets GROUP BY source"
+            ).fetchall()
+            src_dict = dict(src_rows)
+            total_targets = sum(src_dict.values())
+            src_summary = (
+                f"CS:{src_dict.get('certstream', 0)} | "
+                f"crt.sh:{src_dict.get('crt.sh', 0)} | "
+                f"URLScan:{src_dict.get('urlscan', 0)} | "
+                f"Shodan:{src_dict.get('shodan_host', 0) + src_dict.get('shodan_ip', 0)}"
+            )
+
+            task_rows = db_conn.execute(
+                "SELECT status, COUNT(*) FROM scan_tasks GROUP BY status"
+            ).fetchall()
+            task_dict = dict(task_rows)
+
+            due_now = db_conn.execute(
+                "SELECT COUNT(*) FROM scan_tasks WHERE status = 'pending' AND due_at <= ?",
+                (now_utc_iso,),
+            ).fetchone()[0]
+
+            hits_count = 0
+            if os.path.exists(HITS_FILE):
+                with open(HITS_FILE, "r", encoding="utf-8") as f:
+                    hits_count = sum(1 for line in f if line.strip())
+
             print(
-                f"[.] Alive | CT Certs: {CERT_COUNTER} | PaaS Probed: {PAAS_PROBED_COUNTER} | Pending scans: {pending}",
+                f"[{now_local}] HEARTBEAT | Targets: {total_targets} ({src_summary}) | "
+                f"Queue -> DueNow: {due_now}, Scheduled: {task_dict.get('pending', 0)}, "
+                f"Running: {task_dict.get('running', 0)}/{MAX_CONCURRENT_WORKERS}, "
+                f"Done: {task_dict.get('done', 0)} | HITS: {hits_count}",
                 flush=True,
             )
-        await asyncio.sleep(10)
-
-# --- 1. CERTSTREAM LISTENER ---
-def certstream_callback(message, context, db_conn):
-    global CERT_COUNTER
-    if message["message_type"] == "certificate_update":
-        CERT_COUNTER += 1
-        all_domains = message["data"]["leaf_cert"]["all_domains"]
-        for domain in all_domains:
-            if filter_domain(domain):
-                clean_domain = domain.lower().lstrip("*.")
-                enqueue_domain_stages(db_conn, clean_domain)
-
-# --- 2. DIRECT RFC 6962 CT LOG POLLER ---
-def _parse_x509_san_domains(der_cert: bytes) -> list[str]:
-    domains = set()
-    try:
-        cert = x509.load_der_x509_certificate(der_cert)
-        try:
-            san = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-            for name in san.value.get_values_for_type(x509.DNSName):
-                domains.add(name.lower().lstrip("*."))
-        except Exception:
-            pass
-        for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
-            val = attr.value.lower().lstrip("*.")
-            if "." in val and " " not in val:
-                domains.add(val)
-    except Exception:
-        pass
-    return list(domains)
-
-def extract_domains_from_ct_entry(entry: dict) -> list[str]:
-    try:
-        leaf_bytes = base64.b64decode(entry.get("leaf_input", ""))
-        if len(leaf_bytes) < 15:
-            return []
-        entry_type = struct.unpack("!H", leaf_bytes[10:12])[0]
-        if entry_type == 0:
-            cert_len = int.from_bytes(leaf_bytes[12:15], "big")
-            der_cert = leaf_bytes[15 : 15 + cert_len]
-            return _parse_x509_san_domains(der_cert)
-        elif entry_type == 1:
-            extra_bytes = base64.b64decode(entry.get("extra_data", ""))
-            if len(extra_bytes) >= 3:
-                cert_len = int.from_bytes(extra_bytes[0:3], "big")
-                der_cert = extra_bytes[3 : 3 + cert_len]
-                return _parse_x509_san_domains(der_cert)
-    except Exception:
-        pass
-    return []
-
-def discover_active_ct_logs() -> list[str]:
-    fallback_logs = [
-        "https://ct.cloudflare.com/logs/nimbus2026/ct/v1",
-        "https://ct.cloudflare.com/logs/nimbus2027/ct/v1",
-    ]
-    try:
-        req = urllib.request.Request(
-            "https://www.gstatic.com/ct/log_list/v3/log_list.json",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
-        discovered = []
-        for op in data.get("operators", []):
-            for log in op.get("logs", []):
-                if "usable" in log.get("state", {}) and "url" in log:
-                    url = log["url"].rstrip("/") + "/ct/v1"
-                    if "googleapis.com" not in url:
-                        discovered.append(url)
-        if discovered:
-            print(f"[i] Discovered {len(discovered)} live RFC 6962 CT logs", flush=True)
-            return discovered[:8]
-    except Exception:
-        pass
-    return fallback_logs
-
-async def direct_ct_log_poller(db_conn):
-    global CERT_COUNTER
-    loop = asyncio.get_running_loop()
-    ct_logs = await loop.run_in_executor(None, discover_active_ct_logs)
-    log_idx = 0
-
-    while True:
-        base_url = ct_logs[log_idx % len(ct_logs)]
-        log_idx += 1
-        try:
-            sth_req = urllib.request.Request(f"{base_url}/get-sth", headers={"User-Agent": "Mozilla/5.0"})
-            sth_raw = await loop.run_in_executor(
-                None, lambda: urllib.request.urlopen(sth_req, timeout=10).read().decode("utf-8")
-            )
-            tree_size = json.loads(sth_raw).get("tree_size", 0)
-            if tree_size > 1100:
-                target_end = tree_size - 1
-                cur_start = tree_size - 1000
-                queued = 0
-                batch_certs = 0
-
-                while cur_start <= target_end:
-                    ent_req = urllib.request.Request(
-                        f"{base_url}/get-entries?start={cur_start}&end={target_end}",
-                        headers={"User-Agent": "Mozilla/5.0"},
-                    )
-                    ent_raw = await loop.run_in_executor(
-                        None, lambda: urllib.request.urlopen(ent_req, timeout=20).read().decode("utf-8")
-                    )
-                    entries = json.loads(ent_raw).get("entries", [])
-                    if not entries:
-                        break
-                    batch_certs += len(entries)
-                    cur_start += len(entries)
-
-                    for entry in entries:
-                        domains = extract_domains_from_ct_entry(entry)
-                        for d in domains:
-                            if filter_domain(d):
-                                enqueue_domain_stages(db_conn, d)
-                                queued += 1
-
-                CERT_COUNTER += batch_certs
-                if queued:
-                    print(f"[+] CT Log queued {queued} tasks from {batch_certs} certs ({base_url})", flush=True)
         except Exception as e:
-            print(f"[!] CT Log poll warning ({base_url}): {e}", flush=True)
-        await asyncio.sleep(6)
+            print(f"[!] Heartbeat error: {e}", flush=True)
 
-# --- 3. PAAS WILDCARD SUBDOMAIN HUNTER (pages.dev / vercel.app / workers.dev) ---
-PAAS_PREFIXES = [
-    "verify-human", "cloudflare-verify", "human-check", "captcha-verify",
-    "cf-check", "security-verify", "robot-check", "browser-update",
-    "claude-verify", "invoice-view", "doc-verify", "meet-verify", "zoom-check",
-]
 
-def _probe_single_paas_host(host: str) -> bool:
-    try:
-        req = urllib.request.Request(
-            f"https://{host}",
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/133.0.0.0",
-                "Referer": "https://www.google.com/",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            if resp.status == 200:
-                body = resp.read(2048).decode("utf-8", errors="ignore").lower()
-                if any(k in body for k in ["verify", "captcha", "human", "robot", "clipboard", "windows", "turnstile", "check"]):
-                    return True
-    except Exception:
-        pass
-    return False
-
-async def paas_wildcard_prober(db_conn):
-    global PAAS_PROBED_COUNTER
-    loop = asyncio.get_running_loop()
-    chars = string.ascii_lowercase + string.digits
-
+async def worker_loop(worker_id: int, browser, db_conn, db_lock: asyncio.Lock):
+    """Dedicated worker loop: strictly 1 task per worker (2 workers = max 2 running)."""
     while True:
-        candidates = []
-        for _ in range(15):
-            prefix = random.choice(PAAS_PREFIXES)
-            suffix = random.choice(PAAS_SUFFIXES)
-            tag = random.choice([
-                str(random.randint(1, 99)),
-                "".join(random.choices(chars, k=3)),
-                "app", "pro", "live", "web", "v1", "v2",
-            ])
-            candidates.append(f"{prefix}-{tag}{suffix}")
+        async with db_lock:
+            task = claim_single_due_task(db_conn)
 
-        for host in candidates:
-            PAAS_PROBED_COUNTER += 1
-            is_live = await loop.run_in_executor(None, _probe_single_paas_host, host)
-            if is_live:
-                print(f"[+] Live PaaS Lure Candidate Found: {host}", flush=True)
-                enqueue_domain_stages(db_conn, host, immediate_only=True)
+        if not task:
+            await asyncio.sleep(2)
+            continue
 
-        await asyncio.sleep(8)
+        task_id, target, stage = task
+        try:
+            await inspect_target_dual_os(browser, target, stage)
+        except Exception as e:
+            print(f"[!] Worker-{worker_id} error on {target}: {e}", flush=True)
+        finally:
+            async with db_lock:
+                mark_task_done(db_conn, task_id)
+
 
 async def main():
-    print("[1/4] Initializing SQLite queue at:", DB_PATH, flush=True)
     db_conn = init_db()
+    # Reset any orphaned running tasks from an interrupted previous run
     db_conn.execute("UPDATE scan_tasks SET status = 'pending' WHERE status = 'running'")
     db_conn.commit()
 
+    db_lock = asyncio.Lock()
     loop = asyncio.get_running_loop()
-    print("[2/4] Starting Playwright engine...", flush=True)
+
     async with async_playwright() as p:
-        print("[3/4] Launching headless Chromium...", flush=True)
         browser = await p.chromium.launch(
             headless=True,
-            timeout=20000,
             args=[
                 "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
                 "--disable-gpu",
+                "--no-sandbox",
             ],
         )
-        print("[4/4] ClickFix Hunter v3.2 Active! Hits will save to:", HITS_PATH, flush=True)
+        print("[*] ClickFix Hunter v4.5 Active (8GB RAM | 2-Worker Cap | Anti-FP | URLScan + Shodan | 60s Heartbeat)", flush=True)
+        print(f"[*] Hits will save to {os.path.abspath(HITS_FILE)}", flush=True)
 
-        scheduler_task = asyncio.create_task(scheduler_loop(browser, db_conn))
-        ct_poller_task = asyncio.create_task(direct_ct_log_poller(db_conn))
-        paas_task = asyncio.create_task(paas_wildcard_prober(db_conn))
+        # Spawn strictly MAX_CONCURRENT_WORKERS (2) dedicated scan workers
+        for worker_id in range(1, MAX_CONCURRENT_WORKERS + 1):
+            asyncio.create_task(worker_loop(worker_id, browser, db_conn, db_lock))
 
+        # Launch background harvesters & heartbeat
+        asyncio.create_task(crtsh_poller_loop(db_conn))
+        asyncio.create_task(urlscan_harvester_loop(db_conn))
+        asyncio.create_task(shodan_harvester_loop(db_conn))
+        asyncio.create_task(heartbeat_loop(db_conn))
+
+        # Blocking CertStream loop in executor with auto-reconnect
         while True:
             try:
                 await loop.run_in_executor(
@@ -643,8 +596,6 @@ async def main():
                 print(f"[!] CertStream disconnected ({e}), reconnecting in 5s...", flush=True)
                 await asyncio.sleep(5)
 
-        await asyncio.gather(scheduler_task, ct_poller_task, paas_task)
 
 if __name__ == "__main__":
-    print("[0/4] Booting hunter.py (v3.2 Apex-Only + Stealth + PaaS + EtherHiding)...", flush=True)
     asyncio.run(main())
